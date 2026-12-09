@@ -12,8 +12,11 @@ import pytest
 
 from cryptography import utils, x509
 from cryptography.hazmat._oid import ExtendedKeyUsageOID
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509 import ExtensionType
 from cryptography.x509.general_name import DNSName, IPAddress
+from cryptography.x509.oid import NameOID
 from cryptography.x509.verification import (
     Criticality,
     ExtensionPolicy,
@@ -653,3 +656,243 @@ class TestCustomExtensionPolicies:
             builder.build_server_verifier(DNSName("wrong.io")).verify(
                 self.leaf, []
             )
+
+
+class TestWildcardSANNameConstraints:
+    # Regression tests for CVE-2026-34073 (GHSA-m959-cc7f-wv43): a wildcard
+    # DNS SAN must be rejected by any excludedSubtrees constraint it overlaps
+    # (so a peer such as `bar.example.com` cannot validate against a
+    # `*.example.com` leaf when `bar.example.com` is excluded), and must only
+    # be accepted by a permittedSubtrees constraint that contains every name
+    # the wildcard can expand to.
+    not_valid_before = datetime.datetime(2020, 1, 1)
+    not_valid_after = datetime.datetime(2030, 1, 1)
+    validation_time = datetime.datetime(2025, 1, 1)
+
+    @classmethod
+    def _ca(cls, subject, issuer, public_key, signing_key, name_constraints):
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(public_key)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(cls.not_valid_before)
+            .not_valid_after(cls.not_valid_after)
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=None),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(public_key),
+                critical=False,
+            )
+        )
+        if subject != issuer:
+            builder = builder.add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    signing_key.public_key()
+                ),
+                critical=False,
+            )
+        if name_constraints is not None:
+            builder = builder.add_extension(name_constraints, critical=True)
+        return builder.sign(signing_key, hashes.SHA256())
+
+    @classmethod
+    def _verify(cls, name_constraints, peer, with_intermediate=False):
+        root_key = ec.generate_private_key(ec.SECP256R1())
+        root_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, "NC test root")]
+        )
+        intermediates = []
+        if with_intermediate:
+            # The name constraints sit on a subordinate CA rather than on
+            # the trust anchor.
+            root = cls._ca(
+                root_name, root_name, root_key.public_key(), root_key, None
+            )
+            issuer_key = ec.generate_private_key(ec.SECP256R1())
+            issuer_name = x509.Name(
+                [x509.NameAttribute(NameOID.COMMON_NAME, "NC test ICA")]
+            )
+            intermediates.append(
+                cls._ca(
+                    issuer_name,
+                    root_name,
+                    issuer_key.public_key(),
+                    root_key,
+                    name_constraints,
+                )
+            )
+        else:
+            root = cls._ca(
+                root_name,
+                root_name,
+                root_key.public_key(),
+                root_key,
+                name_constraints,
+            )
+            issuer_key = root_key
+            issuer_name = root_name
+
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        leaf = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name(
+                    [x509.NameAttribute(NameOID.COMMON_NAME, "NC test leaf")]
+                )
+            )
+            .issuer_name(issuer_name)
+            .public_key(leaf_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(cls.not_valid_before)
+            .not_valid_after(cls.not_valid_after)
+            .add_extension(
+                x509.BasicConstraints(ca=False, path_length=None),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.SubjectAlternativeName([DNSName("*.example.com")]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    issuer_key.public_key()
+                ),
+                critical=False,
+            )
+            .sign(issuer_key, hashes.SHA256())
+        )
+
+        verifier = (
+            PolicyBuilder()
+            .store(Store([root]))
+            .time(cls.validation_time)
+            .build_server_verifier(DNSName(peer))
+        )
+        return leaf, verifier.verify(leaf, intermediates)
+
+    @pytest.mark.parametrize("with_intermediate", [False, True])
+    @pytest.mark.parametrize(
+        ("excluded", "peer"),
+        [
+            # The CVE-2026-34073 vector: an excluded subtree more specific
+            # than the wildcard's base name.
+            ("bar.example.com", "bar.example.com"),
+            ("BAR.EXAMPLE.COM", "bar.example.com"),
+            ("bar.example.com", "foo.example.com"),
+            # Excluded subtrees containing the wildcard's base name.
+            ("example.com", "foo.example.com"),
+            ("com", "foo.example.com"),
+        ],
+    )
+    def test_wildcard_san_excluded(self, excluded, peer, with_intermediate):
+        nc = x509.NameConstraints(
+            permitted_subtrees=None,
+            excluded_subtrees=[DNSName(excluded)],
+        )
+        with pytest.raises(
+            VerificationError,
+            match="excluded name constraint matched SAN",
+        ):
+            self._verify(nc, peer, with_intermediate)
+
+    @pytest.mark.parametrize("with_intermediate", [False, True])
+    def test_wildcard_san_excluded_with_permitted(self, with_intermediate):
+        nc = x509.NameConstraints(
+            permitted_subtrees=[DNSName("example.com")],
+            excluded_subtrees=[DNSName("bar.example.com")],
+        )
+        with pytest.raises(
+            VerificationError,
+            match="excluded name constraint matched SAN",
+        ):
+            self._verify(nc, "bar.example.com", with_intermediate)
+
+    @pytest.mark.parametrize("with_intermediate", [False, True])
+    @pytest.mark.parametrize(
+        "excluded",
+        [
+            # `*.example.com` matches exactly one label under `example.com`,
+            # so it cannot overlap these subtrees.
+            "baz.bar.example.com",
+            "badexample.com",
+            "example.org",
+        ],
+    )
+    def test_wildcard_san_not_excluded(self, excluded, with_intermediate):
+        nc = x509.NameConstraints(
+            permitted_subtrees=None,
+            excluded_subtrees=[DNSName(excluded)],
+        )
+        leaf, chain = self._verify(nc, "foo.example.com", with_intermediate)
+        assert chain[0] == leaf
+
+    @pytest.mark.parametrize("with_intermediate", [False, True])
+    @pytest.mark.parametrize("permitted", ["example.com", "com"])
+    def test_wildcard_san_permitted(self, permitted, with_intermediate):
+        nc = x509.NameConstraints(
+            permitted_subtrees=[DNSName(permitted)],
+            excluded_subtrees=None,
+        )
+        leaf, chain = self._verify(nc, "foo.example.com", with_intermediate)
+        assert chain[0] == leaf
+
+    @pytest.mark.parametrize("with_intermediate", [False, True])
+    @pytest.mark.parametrize(
+        ("permitted", "peer"),
+        [
+            # A permitted subtree more specific than the wildcard's base name
+            # does not contain every name the wildcard can expand to (e.g.
+            # `bar.example.com` lies outside `foo.example.com`).
+            ("foo.example.com", "bar.example.com"),
+            ("foo.example.com", "foo.example.com"),
+            ("badexample.com", "foo.example.com"),
+        ],
+    )
+    def test_wildcard_san_not_permitted(
+        self, permitted, peer, with_intermediate
+    ):
+        nc = x509.NameConstraints(
+            permitted_subtrees=[DNSName(permitted)],
+            excluded_subtrees=None,
+        )
+        with pytest.raises(
+            VerificationError,
+            match="no permitted name constraints matched SAN",
+        ):
+            self._verify(nc, peer, with_intermediate)
