@@ -3,9 +3,13 @@
 # for complete details.
 
 
+import base64
 import contextlib
 import email.parser
+import json
 import os
+import subprocess
+import sys
 import typing
 from email.message import EmailMessage
 
@@ -857,6 +861,313 @@ class TestPKCS7SignatureBuilder:
         sig = builder.sign(serialization.Encoding.DER, options)
         assert (
             sig.count(rsa_cert.public_bytes(serialization.Encoding.DER)) == 2
+        )
+
+
+# OpenSSL's CVE-2026-45447 regression input
+# (test/smime-eml/pkcs7-empty-digest-set.eml): a multipart/signed S/MIME
+# message whose detached signedData carries an empty digestAlgorithms SET.
+_PKCS7_EMPTY_DIGEST_SET_EML = (
+    b"MIME-Version: 1.0\n"
+    b"Content-Type: multipart/signed; "
+    b'protocol="application/x-pkcs7-signature"; micalg="sha-256"; '
+    b'boundary="----E0314CC5D732C92AE2D7A3BACDCDCFCE"\n'
+    b"\n"
+    b"This is an S/MIME signed message\n"
+    b"\n"
+    b"------E0314CC5D732C92AE2D7A3BACDCDCFCE\n"
+    b"This is the content to be signed.\n"
+    b"\n"
+    b"------E0314CC5D732C92AE2D7A3BACDCDCFCE\n"
+    b'Content-Type: application/x-pkcs7-signature; name="smime.p7s"\n'
+    b"Content-Transfer-Encoding: base64\n"
+    b'Content-Disposition: attachment; filename="smime.p7s"\n'
+    b"\n"
+    b"MIIFWgYJKoZIhvcNAQcCoIIFSzCCBUcCAQExADALBgkqhkiG9w0BBwGgggLuMIIC\n"
+    b"6jCCAdKgAwIBAgIUL5E46FxyhsT7C3G1NS27OtR7XAowDQYJKoZIhvcNAQELBQAw\n"
+    b"FTETMBEGA1UEAwwKUG9DIFNpZ25lcjAeFw0yNjA1MDgxMDIwNDhaFw0yNzA1MDgx\n"
+    b"MDIwNDhaMBUxEzARBgNVBAMMClBvQyBTaWduZXIwggEiMA0GCSqGSIb3DQEBAQUA\n"
+    b"A4IBDwAwggEKAoIBAQDSSu/gupmIlclvmTMHiqOrCqmB8NRTjAMoI//MPJrnFXYp\n"
+    b"FjDPMk7Y/kCcHztudaIvADkowaFtOm4oMinQFhjwCNCo5K5WrrlAitnpcd5QH2nA\n"
+    b"iVZXjjohQUJEd7n33AGqTwo5EGaCK+alAZL7tA7bdhNi/aZ33L3bUNYqoHbXiNsE\n"
+    b"u1tj8frLfIjduOt0TMPSOrrFjjEsrL3T3tg+HmxpalDHz7E6o9zJu0wlk8bcR2Xk\n"
+    b"mpX8RdYCu7K9m39N1F2WKa9WJh24NQLpWRfwD213jaIFK2EXy/XHePDUeiMYtVOV\n"
+    b"oovCSmY7OqowupA7J+4dcsnRjFqgZECctHhAfk+PAgMBAAGjMjAwMB0GA1UdDgQW\n"
+    b"BBRZlupXNYq4fny0SE76sr/CdQ2DUTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3\n"
+    b"DQEBCwUAA4IBAQANOlttTWVz620JNTrPzhiR4x9+5UiF4GSqv8BRJQFj3Xh7fsUp\n"
+    b"+3GDs9M27f4FVh3utJsjt7Sa9ZWLpBVdgjGBwGLAtPsoYMjhnUgZTUvwEk5+aXyv\n"
+    b"zJxn4I7mMbDhlNCMHcVtGdtA+2UOEuvdGfuEilpzPsV8DzM1K3xU5bSWoo0BRFKK\n"
+    b"srHkyEfxCFPAQOcX80ZbMO6zdcXeJjC6mQXGqy2aqeQob0vuSZJ7QHZBlRjY5YHR\n"
+    b"wWlIqG8G3Eist16iTqdX2PQFZT1/QAEQ/LnXARTUUjUroccdci8YNASoeHDpcjRL\n"
+    b"MBrN+QBNZVt5qLhDogwZb2ZwqKfZ8Aqg3oAkMYICPzCCAjsCAQEwLTAVMRMwEQYD\n"
+    b"VQQDDApQb0MgU2lnbmVyAhQvkTjoXHKGxPsLcbU1Lbs61HtcCjANBglghkgBZQME\n"
+    b"AgEFAKCB5DAYBgkqhkiG9w0BCQMxCwYJKoZIhvcNAQcBMBwGCSqGSIb3DQEJBTEP\n"
+    b"Fw0yNjA1MDgxMDIwNDhaMC8GCSqGSIb3DQEJBDEiBCAvyoHfycLqb8UzVPizy1uA\n"
+    b"o3h7tza3HebeiJaSnpIJHzB5BgkqhkiG9w0BCQ8xbDBqMAsGCWCGSAFlAwQBKjAL\n"
+    b"BglghkgBZQMEARYwCwYJYIZIAWUDBAECMAoGCCqGSIb3DQMHMA4GCCqGSIb3DQMC\n"
+    b"AgIAgDANBggqhkiG9w0DAgIBQDAHBgUrDgMCBzANBggqhkiG9w0DAgIBKDANBgkq\n"
+    b"hkiG9w0BAQEFAASCAQBIpl7U2j4YiU1vdZHyx2dCK41ZahtTVOB4RVJcrmopgans\n"
+    b"fICdkSTfb0dVqc13++bYn4i1b2R2os5YIkoGxdrM5aZB7KF9r1xwgrendTF4/BwP\n"
+    b"gQq2khNtKebv9Yr0kOPynFIsgx5BHk99wrzfwidJUFuJJgQ9W0YOf7EGkbnZvPT+\n"
+    b"hV0aeLmJAb5jjWhbDciqUjR3O23JQhzVj4U3vo2TeN7VYmNJsX+fA4sZzIbYSei9\n"
+    b"ps7GZruiRcKgqgUj1l8HjIGMHqd9lccchk/BYyAGxAbgGisntvfJdPZO09wG8rHh\n"
+    b"eS6FYkkXAKBO49WbhE9aVLJH0zgA6gTfyEvOOOS1\n"
+    b"\n"
+    b"------E0314CC5D732C92AE2D7A3BACDCDCFCE--\n"
+    b"\n"
+)
+_PKCS7_EMPTY_DIGEST_SET_CONTENT = b"This is the content to be signed.\r\n"
+
+# Runs test_support.pkcs7_verify() in a child interpreter. On an OpenSSL
+# vulnerable to CVE-2026-45447, PKCS7_verify() frees the caller-owned
+# detached-content BIO when digestAlgorithms is an empty SET, so the caller's
+# own cleanup of that BIO is a use-after-free / double free that takes the
+# whole process down instead of raising.
+_PKCS7_VERIFY_CHILD_SCRIPT = """
+import base64
+import json
+import sys
+
+from cryptography import exceptions, x509
+from cryptography.hazmat.bindings._rust import test_support
+from cryptography.hazmat.primitives import serialization
+
+args = json.loads(sys.stdin.read())
+encoding = getattr(serialization.Encoding, args["encoding"])
+sig = base64.b64decode(args["sig"])
+msg = base64.b64decode(args["msg"])
+certs = [x509.load_pem_x509_certificate(c.encode()) for c in args["certs"]]
+results = set()
+# Repeat the call so a BIO freed behind the caller's back is reused and freed
+# again, which reliably brings an affected process down.
+for _ in range(5):
+    try:
+        test_support.pkcs7_verify(encoding, sig, msg, certs, [])
+    except exceptions.InternalError:
+        results.add("rejected")
+    else:
+        results.add("verified")
+print(",".join(sorted(results)))
+"""
+
+# CVE-2026-45447 is fixed in OpenSSL 3.0.21, 3.4.6, 3.5.7, 3.6.3 and 4.0.1
+# (3.1 - 3.3 are out of support and stay vulnerable). Version numbers are
+# OPENSSL_VERSION_NUMBER (0xMNN00PP0 since 3.0); LibreSSL, BoringSSL and
+# AWS-LC report 0x2/0x1 prefixes and fall outside every range.
+_PKCS7_EMPTY_DIGEST_SET_FIXED_RANGES = [
+    (0x30000150, 0x30100000),
+    (0x30400060, 0x30500000),
+    (0x30500070, 0x30600000),
+    (0x30600030, 0x30700000),
+    (0x40000010, 0x40100000),
+]
+
+
+def _pkcs7_empty_digest_set_fixed(backend) -> bool:
+    version = backend.openssl_version_number()
+    return any(
+        low <= version < high
+        for low, high in _PKCS7_EMPTY_DIGEST_SET_FIXED_RANGES
+    )
+
+
+def _pkcs7_verify_in_subprocess(
+    encoding: serialization.Encoding,
+    sig: bytes,
+    msg: bytes,
+    certs: typing.List[x509.Certificate],
+) -> str:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    # When using pytest-cov it attempts to instrument subprocesses; we don't
+    # need coverage so we remove the env vars.
+    env.pop("COV_CORE_CONFIG", None)
+    env.pop("COV_CORE_DATAFILE", None)
+    env.pop("COV_CORE_SOURCE", None)
+    payload = json.dumps(
+        {
+            "encoding": encoding.name,
+            "sig": base64.b64encode(sig).decode(),
+            "msg": base64.b64encode(msg).decode(),
+            "certs": [
+                c.public_bytes(serialization.Encoding.PEM).decode()
+                for c in certs
+            ],
+        }
+    ).encode()
+    result = subprocess.run(
+        [sys.executable, "-c", _PKCS7_VERIFY_CHILD_SCRIPT],
+        input=payload,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        timeout=300,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    return result.stdout.decode().strip()
+
+
+def _der_read_tlv(data: bytes, offset: int) -> typing.Tuple[int, int, int]:
+    # Returns (tag, start of contents, end of contents) of a definite-length
+    # DER TLV with a single-byte tag.
+    tag = data[offset]
+    length = data[offset + 1]
+    start = offset + 2
+    if length & 0x80:
+        n = length & 0x7F
+        length = int.from_bytes(data[start : start + n], "big")
+        start += n
+    return tag, start, start + length
+
+
+def _der_encode_tlv(tag: int, value: bytes) -> bytes:
+    length = len(value)
+    if length < 0x80:
+        encoded_length = bytes([length])
+    else:
+        body = length.to_bytes((length.bit_length() + 7) // 8, "big")
+        encoded_length = bytes([0x80 | len(body)]) + body
+    return bytes([tag]) + encoded_length + value
+
+
+def _empty_digest_algorithms(der: bytes) -> bytes:
+    # ContentInfo ::= SEQUENCE {
+    #     contentType OBJECT IDENTIFIER, content [0] EXPLICIT SignedData }
+    # SignedData ::= SEQUENCE {
+    #     version INTEGER, digestAlgorithms SET OF AlgorithmIdentifier, ... }
+    tag, ci_start, ci_end = _der_read_tlv(der, 0)
+    assert tag == 0x30 and ci_end == len(der)
+    tag, _, oid_end = _der_read_tlv(der, ci_start)
+    assert tag == 0x06
+    tag, explicit_start, explicit_end = _der_read_tlv(der, oid_end)
+    assert tag == 0xA0 and explicit_end == ci_end
+    tag, sd_start, sd_end = _der_read_tlv(der, explicit_start)
+    assert tag == 0x30 and sd_end == explicit_end
+    tag, _, version_end = _der_read_tlv(der, sd_start)
+    assert tag == 0x02
+    tag, digests_start, digests_end = _der_read_tlv(der, version_end)
+    assert tag == 0x31 and digests_end > digests_start
+    signed_data = (
+        der[sd_start:version_end]
+        + _der_encode_tlv(0x31, b"")
+        + der[digests_end:sd_end]
+    )
+    return _der_encode_tlv(
+        0x30,
+        der[ci_start:oid_end]
+        + _der_encode_tlv(0xA0, _der_encode_tlv(0x30, signed_data)),
+    )
+
+
+def _pkcs7_der_to_pem(der: bytes) -> bytes:
+    b64 = base64.b64encode(der)
+    lines = [b64[i : i + 64] for i in range(0, len(b64), 64)]
+    return (
+        b"-----BEGIN PKCS7-----\n"
+        + b"\n".join(lines)
+        + b"\n-----END PKCS7-----\n"
+    )
+
+
+def _empty_digest_set_vector() -> typing.Tuple[bytes, x509.Certificate]:
+    message = email.parser.BytesParser().parsebytes(
+        _PKCS7_EMPTY_DIGEST_SET_EML
+    )
+    payload = message.get_payload()
+    assert isinstance(payload, list)
+    p7s = payload[1].get_payload(decode=True)
+    assert isinstance(p7s, bytes)
+    # version 1 followed by an empty digestAlgorithms SET
+    assert b"\x02\x01\x01\x31\x00" in p7s
+    [signer] = pkcs7.load_der_pkcs7_certificates(p7s)
+    return p7s, signer
+
+
+@pytest.mark.supported(
+    only_if=lambda backend: backend.pkcs7_supported()
+    and _pkcs7_empty_digest_set_fixed(backend),
+    skip_message="Requires OpenSSL with the CVE-2026-45447 fix",
+)
+class TestPKCS7VerifyEmptyDigestAlgorithms:
+    # CVE-2026-45447: a detached SignedData whose digestAlgorithms is an
+    # empty SET must be rejected without PKCS7_verify() freeing the
+    # caller-owned detached-content BIO.
+    #
+    # The OpenSSL vector's signer certificate is valid until 2027-05-08; the
+    # repository-CA tests below rebuild the same structure with a signer
+    # that does not expire, so the vulnerable path stays covered.
+
+    def test_openssl_vector_smime(self, backend):
+        _, signer = _empty_digest_set_vector()
+        assert (
+            _pkcs7_verify_in_subprocess(
+                serialization.Encoding.SMIME,
+                _PKCS7_EMPTY_DIGEST_SET_EML,
+                _PKCS7_EMPTY_DIGEST_SET_CONTENT,
+                [signer],
+            )
+            == "rejected"
+        )
+
+    def test_openssl_vector_der(self, backend):
+        p7s, signer = _empty_digest_set_vector()
+        assert (
+            _pkcs7_verify_in_subprocess(
+                serialization.Encoding.DER,
+                p7s,
+                _PKCS7_EMPTY_DIGEST_SET_CONTENT,
+                [signer],
+            )
+            == "rejected"
+        )
+
+    def test_detached_der(self, backend):
+        data = b"hello world"
+        cert, key = _load_cert_key()
+        sig = (
+            pkcs7.PKCS7SignatureBuilder()
+            .set_data(data)
+            .add_signer(cert, key, hashes.SHA256())
+            .sign(
+                serialization.Encoding.DER,
+                [pkcs7.PKCS7Options.DetachedSignature],
+            )
+        )
+        # The untampered signature verifies through the same harness.
+        assert (
+            _pkcs7_verify_in_subprocess(
+                serialization.Encoding.DER, sig, data, [cert]
+            )
+            == "verified"
+        )
+        tampered = _empty_digest_algorithms(sig)
+        assert b"\x02\x01\x01\x31\x00" in tampered
+        assert b"\x02\x01\x01\x31\x00" not in sig
+        assert (
+            _pkcs7_verify_in_subprocess(
+                serialization.Encoding.DER, tampered, data, [cert]
+            )
+            == "rejected"
+        )
+
+    def test_detached_pem(self, backend):
+        data = b"hello world"
+        cert, key = _load_cert_key()
+        sig = (
+            pkcs7.PKCS7SignatureBuilder()
+            .set_data(data)
+            .add_signer(cert, key, hashes.SHA256())
+            .sign(
+                serialization.Encoding.DER,
+                [pkcs7.PKCS7Options.DetachedSignature],
+            )
+        )
+        tampered = _pkcs7_der_to_pem(_empty_digest_algorithms(sig))
+        assert (
+            _pkcs7_verify_in_subprocess(
+                serialization.Encoding.PEM, tampered, data, [cert]
+            )
+            == "rejected"
         )
 
 
